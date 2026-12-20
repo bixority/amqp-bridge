@@ -1,6 +1,6 @@
 [package]
 name = "amqp-bridge"
-version = "0.3.13"
+version = "0.3.14"
 rust-version = "1.100"
 edition = "2024"
 description = "AMQP bridge"
@@ -12,10 +12,10 @@ async-trait = "0.1.92"
 axum = "0.8.9"
 futures = "0.3.34"
 lapin = "4.13.0"
-serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["full"] }
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["json", "env-filter", "fmt"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["json", "env-filter", "fmt"] }
 url = "2.5.9"
 
 [lints.rust]
