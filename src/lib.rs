@@ -10,7 +10,7 @@ mod transform;
 use std::future::Future;
 use std::time::Duration;
 use tokio::sync::watch;
-use tokio::time::sleep;
+use tokio::time::{sleep, timeout};
 use tracing::{error, info};
 
 pub use lapin;
@@ -52,15 +52,12 @@ pub async fn run_with_recovery(
 ) {
     let (stop, stopped) = watch::channel(false);
     tokio::select! {
-        () = reconnect(config, ready, transformer, &stopped) => {}
+        () = reconnect(config, ready, transformer, stopped) => {}
         () = async {
             shutdown.await;
             info!(event = "shutdown_signal", "Shutting down");
-            // Finish the messages in flight, unless nothing can flow anyway.
             stop.send_replace(true);
-            if *ready.borrow() {
-                sleep(SHUTDOWN_LIMIT).await;
-            }
+            sleep(SHUTDOWN_LIMIT).await;
         } => {}
     }
     bridge::set_ready(ready, false);
@@ -70,7 +67,7 @@ async fn reconnect(
     config: &Config,
     ready: &watch::Sender<bool>,
     transformer: &impl MessageTransformer,
-    stop: &watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
 ) {
     while let Err(failure) = bridge::run(config, ready, transformer, stop.clone()).await {
         bridge::set_ready(ready, false);
@@ -80,7 +77,10 @@ async fn reconnect(
             retry_delay_secs = RECONNECT_DELAY.as_secs(),
             "Bridge failed, connecting again"
         );
-        sleep(RECONNECT_DELAY).await;
+        let stopped = timeout(RECONNECT_DELAY, stop.wait_for(|stop| *stop)).await;
+        if stopped.is_ok() {
+            return;
+        }
     }
 }
 

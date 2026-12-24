@@ -470,6 +470,26 @@ async fn sigterm_ends_the_bridge() -> TestResult {
 
 #[tokio::test]
 #[ignore = "needs a broker, see the top of this file"]
+async fn sigterm_gives_a_failed_message_back() -> TestResult {
+    let broker = Broker::new("back", &strict_quorum_queue()).await?;
+    broker.declare_exchange(ExchangeKind::Direct).await?;
+    broker.send(b"message", BasicProperties::default()).await?;
+    for _ in 0..3 {
+        let mut bridge = Bridge::start("back", &[]).await?;
+        // It has failed once and waits to put the message back.
+        sleep(Duration::from_millis(500)).await;
+        let (status, time) = bridge.terminate().await?;
+        assert!(status.success(), "{status}");
+        assert!(time < Duration::from_secs(2), "{time:?}");
+    }
+    broker.bind_target(&[], &[]).await?;
+    let _bridge = Bridge::start("back", &[]).await?;
+    assert_eq!(broker.receive_text().await?, "message");
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "needs a broker, see the top of this file"]
 async fn sigterm_ends_a_bridge_that_is_connecting() -> TestResult {
     let _broker = Broker::with_target("silent").await?;
     // Accepts connections and never answers.

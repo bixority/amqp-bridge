@@ -1,6 +1,6 @@
 use crate::conf::Config;
 use crate::transform::{Message, MessageTransformer, TransformError};
-use futures_util::{StreamExt, TryStreamExt, stream};
+use futures_util::{StreamExt, TryStreamExt};
 use lapin::message::Delivery;
 use lapin::options::{
     BasicAckOptions, BasicCancelOptions, BasicConsumeOptions, BasicNackOptions,
@@ -20,6 +20,8 @@ use tracing::{Level, enabled, error, info, warn};
 const CONSUMER_TAG: &str = "bridge_consumer";
 /// A broker can accept a connection and then never answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the source broker may take to accept messages back.
+const GIVE_BACK_LIMIT: Duration = Duration::from_secs(5);
 /// How long a message that the target did not take waits before it goes back.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
@@ -65,20 +67,12 @@ pub(crate) async fn run(
     config: &Config,
     ready: &watch::Sender<bool>,
     transformer: &impl MessageTransformer,
-    stop: watch::Receiver<bool>,
+    mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
-    let (_source_connection, source) = connect(&config.source_dsn, "source").await?;
-    let (target_connection, target) = connect(&config.target_dsn, "target").await?;
-    // Without this the target confirms nothing, and a publish counts as done
-    // as soon as it is written to the socket.
-    target
-        .confirm_select(ConfirmSelectOptions::default())
-        .await
-        .map_err(Failure::amqp("Cannot enable publisher confirms"))?;
-    source
-        .basic_qos(config.prefetch.get(), BasicQosOptions::default())
-        .await
-        .map_err(Failure::amqp("Cannot set the prefetch"))?;
+    let [(_source_connection, source), (target_connection, target)] = tokio::select! {
+        channels = open(config) => channels?,
+        _ = stop.wait_for(|stop| *stop) => return Ok(()),
+    };
     let mut consumer = source
         .basic_consume(
             config.source_queue.as_str().into(),
@@ -110,11 +104,32 @@ pub(crate) async fn run(
 
     // Give back what is not acknowledged before the connection closes: a quorum
     // queue counts a lost connection as a failed delivery, and drops the message
-    // the 21st time. The consumer goes first, or it would get them again.
-    let cancel = BasicCancelOptions { nowait: true };
-    let _ = source.basic_cancel(CONSUMER_TAG.into(), cancel).await;
-    let _ = source.basic_nack(0, requeue(true)).await;
+    // the 21st time.
+    let _ = timeout(GIVE_BACK_LIMIT, async {
+        bridge.stop_consuming().await;
+        source.basic_nack(0, requeue(true)).await
+    })
+    .await;
     result
+}
+
+/// Opens the channel to receive from and the channel to publish to.
+async fn open(config: &Config) -> Result<[(Connection, Channel); 2]> {
+    let source = connect(&config.source_dsn, "source").await?;
+    let target = connect(&config.target_dsn, "target").await?;
+    source
+        .1
+        .basic_qos(config.prefetch.get(), BasicQosOptions::default())
+        .await
+        .map_err(Failure::amqp("Cannot set the prefetch"))?;
+    // Without this the target confirms nothing, and a publish counts as done
+    // as soon as it is written to the socket.
+    target
+        .1
+        .confirm_select(ConfirmSelectOptions::default())
+        .await
+        .map_err(Failure::amqp("Cannot enable publisher confirms"))?;
+    Ok([source, target])
 }
 
 async fn connect(uri: &AMQPUri, broker: &'static str) -> Result<(Connection, Channel)> {
@@ -172,22 +187,36 @@ struct Bridge<'a, T> {
 }
 
 impl<T: MessageTransformer> Bridge<'_, T> {
-    /// Forwards up to `prefetch` messages at the same time.
+    /// Forwards up to `prefetch` messages at the same time, until `stop` turns true.
     async fn forward_all(
         &self,
         consumer: &mut Consumer,
         mut stop: watch::Receiver<bool>,
     ) -> Result<()> {
         consumer
-            .map(|delivery| delivery.map_err(Failure::amqp("The source consumer failed")))
-            .chain(stream::once(ready(Err(Failure::ConsumerEnded))))
-            .take_until(async move {
+            .take_until(async {
                 let _ = stop.wait_for(|stop| *stop).await;
+                self.stop_consuming().await;
             })
-            .map(|delivery| async { self.forward(delivery?).await })
+            .map(|delivery| async {
+                let delivery = delivery.map_err(Failure::amqp("The source consumer failed"))?;
+                self.forward(delivery).await
+            })
             .buffer_unordered(self.config.prefetch.get().into())
             .try_for_each(|()| ready(Ok(())))
-            .await
+            .await?;
+        if *stop.borrow() {
+            Ok(())
+        } else {
+            Err(Failure::ConsumerEnded)
+        }
+    }
+
+    /// Returns when the source sends no more messages. Before that, every message
+    /// put back comes again at once.
+    async fn stop_consuming(&self) {
+        let options = BasicCancelOptions::default();
+        let _ = self.source.basic_cancel(CONSUMER_TAG.into(), options).await;
     }
 
     /// Acknowledges a message once the target has it, or puts it back. Fails only
