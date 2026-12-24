@@ -99,6 +99,23 @@ async fn keeps_messages_while_the_exchange_is_missing() -> Result<()> {
     Ok(())
 }
 
+/// lapin does not use the number of a channel again after the broker closed it.
+#[tokio::test]
+async fn goes_on_after_the_target_closed_many_channels() -> Result<()> {
+    let (source, target) = brokers(&[]).await?;
+    source.send_numbers(4).await?;
+    let four_channels = format!("{}?channel_max=4", target.dsn());
+    let bridge = Bridge::start(&source.dsn(), &four_channels, 4).await?;
+
+    // Four channels are closed every second.
+    bridge.wait_for_ready(503).await?;
+    sleep(Duration::from_secs(4)).await;
+    target.declare_exchange(ExchangeKind::Direct).await?;
+    target.bind_target(&[], &[]).await?;
+    target.receive_each_number_once(4).await?;
+    bridge.wait_for_ready(200).await
+}
+
 #[tokio::test]
 async fn keeps_messages_while_the_target_queue_is_full() -> Result<()> {
     let (source, target) = brokers(&[]).await?;
@@ -132,7 +149,7 @@ async fn other_messages_pass_a_refused_one() -> Result<()> {
     // One at a time, each of them would wait a second for the refused one.
     assert!(start.elapsed() < Duration::from_secs(10), "too slow");
     bridge.terminate().await?;
-    let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+    let (left, _) = source.receive_back().await?;
     assert_eq!(left, b"refused");
     Ok(())
 }
@@ -149,7 +166,7 @@ async fn other_messages_pass_one_that_closes_the_channel() -> Result<()> {
     target.receive_each_number_once(20).await?;
     bridge.wait_for_ready(503).await?;
     bridge.terminate().await?;
-    let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+    let (left, _) = source.receive_back().await?;
     assert!(left == too_large);
     Ok(())
 }
@@ -170,7 +187,7 @@ async fn does_not_take_one_message_for_another() -> Result<()> {
     target.receive_each_number_once(100).await?;
     bridge.terminate().await?;
     for _ in 0..100 {
-        let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+        let (left, _) = source.receive_back().await?;
         assert_eq!(left, b"refused");
     }
     assert_eq!(source.get(SOURCE_QUEUE).await?, None);
@@ -450,7 +467,7 @@ async fn finishes_only_the_message_in_flight_when_it_stops() -> Result<()> {
     target.receive_numbers(1).await?;
     assert_eq!(target.get(TARGET_QUEUE).await?, None);
     for number in ["1", "2"] {
-        let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+        let (left, _) = source.receive_back().await?;
         assert_eq!(left, number.as_bytes());
     }
     Ok(())
@@ -466,7 +483,7 @@ async fn gives_back_a_message_that_never_finishes_when_it_stops() -> Result<()> 
     sleep(Duration::from_millis(300)).await;
     bridge.stop().await?;
 
-    let (left, properties) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+    let (left, properties) = source.receive_back().await?;
     assert_eq!(left, body.as_bytes());
     let headers = properties.headers().clone().unwrap_or_default();
     let failed_deliveries = headers.inner().get("x-delivery-count");
@@ -485,7 +502,7 @@ async fn a_failed_message_does_not_take_others_back() -> Result<()> {
     sleep(Duration::from_secs(2)).await;
     bridge.stop().await?;
     assert_eq!(target.get(TARGET_QUEUE).await?, None);
-    let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+    let (left, _) = source.receive_back().await?;
     assert_eq!(left, b"fail");
     assert_eq!(source.get(SOURCE_QUEUE).await?, None);
     Ok(())

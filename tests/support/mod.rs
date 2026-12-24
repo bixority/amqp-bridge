@@ -173,16 +173,27 @@ impl Broker {
         Ok(Some((message.delivery.data, message.delivery.properties)))
     }
 
-    /// The next message in the target queue, waiting for it if needed.
-    pub async fn receive(&self) -> Result<(Vec<u8>, BasicProperties)> {
+    /// The next message in `queue`, waiting for it if needed.
+    async fn receive_from(&self, queue: &str) -> Result<(Vec<u8>, BasicProperties)> {
         let start = Instant::now();
         while start.elapsed() < DEADLINE {
-            if let Some(message) = self.get(TARGET_QUEUE).await? {
+            if let Some(message) = self.get(queue).await? {
                 return Ok(message);
             }
             sleep(Duration::from_millis(5)).await;
         }
-        Err("no message in the target queue".into())
+        Err(format!("no message in the queue {queue}").into())
+    }
+
+    /// The next message in the target queue.
+    pub async fn receive(&self) -> Result<(Vec<u8>, BasicProperties)> {
+        self.receive_from(TARGET_QUEUE).await
+    }
+
+    /// The next message that a bridge gave back. The broker needs a moment for that
+    /// after the bridge has ended.
+    pub async fn receive_back(&self) -> Result<(Vec<u8>, BasicProperties)> {
+        self.receive_from(SOURCE_QUEUE).await
     }
 
     pub async fn receive_text(&self) -> Result<String> {

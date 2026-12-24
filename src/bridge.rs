@@ -31,6 +31,9 @@ const SLOW_TARGET: Duration = Duration::from_secs(5);
 /// How long a message that the target did not take waits before it goes back.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
 
+/// The code for closing a connection without a complaint.
+const REPLY_SUCCESS: u16 = 200;
+
 const PUT_BACK: BasicNackOptions = BasicNackOptions {
     multiple: false,
     requeue: true,
@@ -270,7 +273,16 @@ impl<T: MessageTransformer> Bridge<'_, T> {
         let idle = self.idle.lock().expect(UNPOISONED).pop();
         let channel = match idle {
             Some(channel) => channel,
-            None => self.open_channel().await?,
+            None => match self.open_channel().await {
+                Ok(channel) => channel,
+                Err(failure) => {
+                    // lapin does not use the number of a channel again after the
+                    // broker closed it. When none is left, only another connection
+                    // helps.
+                    let _ = self.target.close(REPLY_SUCCESS, "".into()).await;
+                    return Err(failure);
+                }
+            },
         };
         // Without `mandatory` the broker drops a message that matches no queue, and
         // still confirms it.

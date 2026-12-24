@@ -33,7 +33,7 @@ TARGET_DSN=amqp://user:password@target-host:5672/%2f \
 | `TARGET_DSN` | required | Broker to write to |
 | `TARGET_EXCHANGE` | `new_xchg` | Must exist. Empty is the default exchange |
 | `TARGET_ROUTING_KEY` | `update` | |
-| `PREFETCH` | `1` | How many messages are on their way at the same time. Limited by the channels that the target allows for a connection, 256 by default in RabbitMQ |
+| `PREFETCH` | `1` | How many messages are on their way at the same time. Limited by the channels that the target allows for a connection, 256 by default in RabbitMQ. Must not be higher than `max-channels`, if that limit is set for the user at the target |
 | `HEALTH_SERVICE_ADDR` | `0.0.0.0` | |
 | `HEALTH_SERVICE_PORT` | `8080` | |
 | `LOG_FORMAT` | `json` | `pretty` for a format that is easier to read |
