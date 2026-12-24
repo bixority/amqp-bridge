@@ -12,11 +12,11 @@
 mod support;
 
 use amqp_bridge::{Config, Message, MessageTransformer, TransformError, run_with_recovery};
+use lapin::options::QueueDeleteOptions;
 use lapin::types::AMQPValue;
 use lapin::{BasicProperties, ExchangeKind};
 use std::collections::BTreeSet;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use support::{
@@ -89,8 +89,9 @@ async fn keeps_messages_while_the_exchange_is_missing() -> Result<()> {
     source.send("message", BasicProperties::default()).await?;
     let bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
 
-    // The target closes the channel each time: this is three connections.
-    sleep(Duration::from_secs(12)).await;
+    // The target closes the channel each time.
+    bridge.wait_for_ready(503).await?;
+    sleep(Duration::from_secs(5)).await;
     assert_eq!(bridge.status("/healthz").await?, 200);
     target.declare_exchange(ExchangeKind::Direct).await?;
     target.bind_target(&[], &[]).await?;
@@ -126,10 +127,53 @@ async fn other_messages_pass_a_refused_one() -> Result<()> {
         source.send(number.to_string(), properties.clone()).await?;
     }
     let mut bridge = Bridge::start(&source.dsn(), &target.dsn(), 2).await?;
+    let start = Instant::now();
     target.receive_numbers(20).await?;
+    // One at a time, each of them would wait a second for the refused one.
+    assert!(start.elapsed() < Duration::from_secs(10), "too slow");
     bridge.terminate().await?;
     let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
     assert_eq!(left, b"refused");
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_messages_pass_one_that_closes_the_channel() -> Result<()> {
+    let (source, target) = brokers_with_target().await?;
+    let limit = "persistent_term:put(max_message_size, 1000).";
+    target.rabbitmqctl(&["eval", limit]).await?;
+    let too_large = [b'x'; 2_000];
+    source.send(too_large, BasicProperties::default()).await?;
+    source.send_numbers(20).await?;
+    let mut bridge = Bridge::start(&source.dsn(), &target.dsn(), 10).await?;
+    target.receive_each_number_once(20).await?;
+    bridge.wait_for_ready(503).await?;
+    bridge.terminate().await?;
+    let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+    assert!(left == too_large);
+    Ok(())
+}
+
+#[tokio::test]
+async fn does_not_take_one_message_for_another() -> Result<()> {
+    let (source, target) = brokers(&[]).await?;
+    target.declare_exchange(ExchangeKind::Headers).await?;
+    let wanted = [("wanted", text("yes"))];
+    target.bind_target(&[], &wanted).await?;
+    // The broker confirms them at the same time, and returns every second one.
+    let properties = BasicProperties::default().with_headers(table(&wanted));
+    for number in 0..100 {
+        source.send(number.to_string(), properties.clone()).await?;
+        source.send("refused", BasicProperties::default()).await?;
+    }
+    let mut bridge = Bridge::start(&source.dsn(), &target.dsn(), 200).await?;
+    target.receive_each_number_once(100).await?;
+    bridge.terminate().await?;
+    for _ in 0..100 {
+        let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+        assert_eq!(left, b"refused");
+    }
+    assert_eq!(source.get(SOURCE_QUEUE).await?, None);
     Ok(())
 }
 
@@ -187,6 +231,41 @@ async fn is_not_ready_while_the_target_blocks_publishers() -> Result<()> {
     bridge.wait_for_ready(200).await
 }
 
+#[tokio::test]
+async fn is_not_ready_while_the_target_does_not_answer() -> Result<()> {
+    let (source, target) = brokers_with_target().await?;
+    let bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
+    bridge.wait_for_ready(200).await?;
+    target.freeze().await?;
+    source.send_numbers(2).await?;
+    bridge.wait_for_ready(503).await?;
+    target.thaw().await?;
+    bridge.wait_for_ready(200).await?;
+    target.receive_each_number_once(2).await
+}
+
+#[tokio::test]
+async fn connects_again_after_the_source_queue_is_deleted() -> Result<()> {
+    let (source, target) = brokers_with_target().await?;
+    let delete_queue = async || {
+        let options = QueueDeleteOptions::default();
+        let channel = &source.channel;
+        channel.queue_delete(SOURCE_QUEUE.into(), options).await
+    };
+    let mut bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
+    bridge.wait_for_ready(200).await?;
+    delete_queue().await?;
+    bridge.wait_for_ready(503).await?;
+    source.declare_queue(SOURCE_QUEUE, &[]).await?;
+    source.send_numbers(1).await?;
+    target.receive_numbers(1).await?;
+
+    // SIGTERM also ends a bridge that waits to connect again.
+    delete_queue().await?;
+    bridge.wait_for_ready(503).await?;
+    bridge.terminate().await
+}
+
 /// Forwards connections to `address` until aborted. Aborting cuts them all.
 fn proxy(listener: TcpListener, address: String) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -236,7 +315,7 @@ async fn sigterm_ends_the_bridge() -> Result<()> {
 
     // What was published is acknowledged, so a second bridge repeats nothing.
     let _second = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
-    target.receive_numbers(500).await
+    target.receive_each_number_once(500).await
 }
 
 #[tokio::test]
@@ -294,6 +373,7 @@ impl Library {
     fn start(
         source: &Broker,
         target: &Broker,
+        prefetch: u16,
         transformer: impl MessageTransformer + Send + 'static,
     ) -> Result<Self> {
         let config = Config {
@@ -304,7 +384,7 @@ impl Library {
             target_dsn: target.dsn().parse()?,
             target_exchange: EXCHANGE.into(),
             target_routing_key: KEY.into(),
-            prefetch: NonZeroU16::MIN,
+            prefetch: prefetch.try_into()?,
         };
         let (stop, mut stopped) = watch::channel(false);
         let (is_ready, ready) = watch::channel(false);
@@ -337,18 +417,23 @@ async fn tries_again_after_a_transformer_error() -> Result<()> {
     source.send("message", BasicProperties::default()).await?;
 
     let start = Instant::now();
-    let bridge = Library::start(&source, &target, Unsteady(AtomicU32::new(0)))?;
+    let bridge = Library::start(&source, &target, 1, Unsteady(AtomicU32::new(0)))?;
     assert_eq!(target.receive_text().await?, "MESSAGE");
     assert!(start.elapsed() > Duration::from_secs(3), "retried too fast");
     bridge.stop().await
 }
 
-/// Takes a second for each message.
-struct Slow;
+/// Does what the message says.
+struct Obedient;
 
-impl MessageTransformer for Slow {
+impl MessageTransformer for Obedient {
     async fn transform(&self, message: Message) -> std::result::Result<Message, TransformError> {
-        sleep(Duration::from_secs(1)).await;
+        match message.data.as_slice() {
+            b"fail" => return Err("as told".into()),
+            b"panic" => panic!("as told"),
+            b"wait for ever" => std::future::pending().await,
+            _ => sleep(Duration::from_millis(1_500)).await,
+        }
         Ok(message)
     }
 }
@@ -357,7 +442,7 @@ impl MessageTransformer for Slow {
 async fn finishes_only_the_message_in_flight_when_it_stops() -> Result<()> {
     let (source, target) = brokers_with_target().await?;
     source.send_numbers(3).await?;
-    let mut bridge = Library::start(&source, &target, Slow)?;
+    let mut bridge = Library::start(&source, &target, 1, Obedient)?;
     bridge.ready.wait_for(|ready| *ready).await?;
     sleep(Duration::from_millis(300)).await;
     bridge.stop().await?;
@@ -368,6 +453,52 @@ async fn finishes_only_the_message_in_flight_when_it_stops() -> Result<()> {
         let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
         assert_eq!(left, number.as_bytes());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn gives_back_a_message_that_never_finishes_when_it_stops() -> Result<()> {
+    let (source, target) = brokers(&strict_quorum_queue()).await?;
+    let body = "wait for ever";
+    source.send(body, BasicProperties::default()).await?;
+    let mut bridge = Library::start(&source, &target, 1, Obedient)?;
+    bridge.ready.wait_for(|ready| *ready).await?;
+    sleep(Duration::from_millis(300)).await;
+    bridge.stop().await?;
+
+    let (left, properties) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+    assert_eq!(left, body.as_bytes());
+    let headers = properties.headers().clone().unwrap_or_default();
+    let failed_deliveries = headers.inner().get("x-delivery-count");
+    assert_eq!(failed_deliveries, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_message_does_not_take_others_back() -> Result<()> {
+    let (source, target) = brokers_with_target().await?;
+    // The first one is still on its way when the second one is put back.
+    source.send("slow", BasicProperties::default()).await?;
+    source.send("fail", BasicProperties::default()).await?;
+    let bridge = Library::start(&source, &target, 2, Obedient)?;
+    assert_eq!(target.receive_text().await?, "slow");
+    sleep(Duration::from_secs(2)).await;
+    bridge.stop().await?;
+    assert_eq!(target.get(TARGET_QUEUE).await?, None);
+    let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+    assert_eq!(left, b"fail");
+    assert_eq!(source.get(SOURCE_QUEUE).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn is_not_ready_after_a_panic() -> Result<()> {
+    let (source, target) = brokers_with_target().await?;
+    let mut bridge = Library::start(&source, &target, 1, Obedient)?;
+    bridge.ready.wait_for(|ready| *ready).await?;
+    source.send("panic", BasicProperties::default()).await?;
+    assert!(timeout(DEADLINE, bridge.bridge).await?.is_err());
+    assert!(!*bridge.ready.borrow());
     Ok(())
 }
 

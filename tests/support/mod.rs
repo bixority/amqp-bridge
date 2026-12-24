@@ -6,11 +6,12 @@ use lapin::options::{
 };
 use lapin::types::{AMQPValue, FieldTable, ShortString};
 use lapin::{BasicProperties, Channel, Connection, ConnectionProperties, ExchangeKind};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::net::SocketAddr;
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use testcontainers::core::{CmdWaitFor, ExecCommand, IntoContainerPort};
+use testcontainers::core::{ExecCommand, IntoContainerPort};
 use testcontainers::runners::AsyncRunner;
 use testcontainers::{ContainerAsync, ContainerRequest, GenericImage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -71,14 +72,28 @@ impl Broker {
 
     pub async fn rabbitmqctl(&self, arguments: &[&str]) -> Result<()> {
         let command = ["rabbitmqctl"].iter().chain(arguments).copied();
-        let command = ExecCommand::new(command).with_cmd_ready_condition(CmdWaitFor::exit_code(0));
-        self.container.exec(command).await?;
-        Ok(())
+        let mut result = self.container.exec(ExecCommand::new(command)).await?;
+        // Podman has an exit code for a command that still runs. The output ends
+        // when the command does.
+        let output = result.stderr_to_vec().await?;
+        match result.exit_code().await? {
+            Some(0) => Ok(()),
+            _ => Err(String::from_utf8(output)?.into()),
+        }
     }
 
     /// Closes all connections and refuses new ones.
     pub async fn shut_down(&self) -> Result<()> {
         self.rabbitmqctl(&["stop_app"]).await
+    }
+
+    /// Leaves all connections open and answers nothing.
+    pub async fn freeze(&self) -> Result<()> {
+        Ok(self.container.pause().await?)
+    }
+
+    pub async fn thaw(&self) -> Result<()> {
+        Ok(self.container.unpause().await?)
     }
 
     pub async fn bring_back(&mut self) -> Result<()> {
@@ -133,7 +148,7 @@ impl Broker {
                 SOURCE_QUEUE.into(),
                 BasicPublishOptions::default(),
                 body.as_ref(),
-                properties.with_delivery_mode(2),
+                properties,
             )
             .await?
             .await?;
@@ -178,6 +193,17 @@ impl Broker {
         for number in 0..count {
             assert_eq!(self.receive_text().await?, number.to_string());
         }
+        Ok(())
+    }
+
+    /// Like `receive_numbers`, in any order. The target queue is empty then.
+    pub async fn receive_each_number_once(&self, count: u32) -> Result<()> {
+        let mut missing: BTreeSet<u32> = (0..count).collect();
+        while !missing.is_empty() {
+            let number = self.receive_text().await?.parse()?;
+            assert!(missing.remove(&number), "{number} came twice");
+        }
+        assert_eq!(self.get(TARGET_QUEUE).await?, None);
         Ok(())
     }
 }

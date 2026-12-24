@@ -1,5 +1,5 @@
 use serde::ser::{SerializeMap, Serializer};
-use std::fmt::{self, Display};
+use std::fmt;
 use tracing::{Event, Level, Subscriber};
 use tracing_serde::SerdeMapVisitor;
 use tracing_subscriber::EnvFilter;
@@ -62,21 +62,14 @@ fn write_event(writer: &mut Writer<'_>, event: &Event<'_>) -> serde_json::Result
 
     let mut json = serde_json::Serializer::new(IoWriter(writer));
     let mut map = json.serialize_map(None)?;
-    map.serialize_entry("timestamp", &format_args!("{Now}"))?;
+    let now = fmt::from_fn(|f| SystemTime.format_time(&mut Writer::new(f)));
+    map.serialize_entry("timestamp", &format_args!("{now}"))?;
     map.serialize_entry("level", level)?;
     map.serialize_entry("logger", metadata.target())?;
 
     let mut fields = SerdeMapVisitor::new(map);
     event.record(&mut fields);
     fields.finish()
-}
-
-struct Now;
-
-impl Display for Now {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        SystemTime.format_time(&mut Writer::new(f))
-    }
 }
 
 /// Lets `serde_json`, which wants an `io::Write`, write into a `Writer`.
@@ -145,7 +138,7 @@ mod tests {
     }
 
     /// The line the real formatter writes for `event`, without its timestamp.
-    fn logged(event: fn()) -> Value {
+    fn logged(event: impl FnOnce()) -> Value {
         let buffer = Buffer::default();
         let writer = buffer.clone();
         let layer = tracing_subscriber::fmt::layer()
@@ -201,13 +194,10 @@ mod tests {
     #[test]
     fn displayed_values_stay_strings() {
         for body in [r#"{"a":1}"#, "42", "1.10", "true", "null", "\"q\"", "text"] {
-            BODY.set(body);
-            let line = logged(|| info!(preview = %BODY.get(), "x"));
+            let line = logged(|| info!(preview = %body, "x"));
             assert_eq!(line["preview"], body);
         }
     }
-
-    thread_local!(static BODY: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") });
 
     #[test]
     fn numbers_and_booleans_keep_their_type() {

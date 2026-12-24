@@ -22,7 +22,7 @@ pub use crate::logging::{LogFormat, init_logging};
 pub use crate::transform::{Message, MessageTransformer, PassThrough, TransformError};
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
-/// How long messages in flight may take to finish after `shutdown`.
+/// How long the bridge may take to end after `shutdown`.
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 /// Run the bridge until `shutdown` completes, and connect again after every failure.
@@ -47,12 +47,16 @@ const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 /// # Ok(())
 /// # }
 /// ```
+///
+/// End it with `shutdown`. If the future is dropped while it connects, a connection
+/// can stay open and hold messages until the process ends.
 pub async fn run_with_recovery(
     config: &Config,
     shutdown: impl Future<Output = ()>,
     ready: &watch::Sender<bool>,
     transformer: &impl MessageTransformer,
 ) {
+    let _not_ready_at_end = NotReadyAtEnd(ready);
     let (stop, stopped) = watch::channel(false);
     tokio::select! {
         () = reconnect(config, ready, transformer, stopped) => {}
@@ -63,7 +67,15 @@ pub async fn run_with_recovery(
             sleep(SHUTDOWN_LIMIT).await;
         } => {}
     }
-    bridge::set_ready(ready, false);
+}
+
+/// Also when a transformer panics.
+struct NotReadyAtEnd<'a>(&'a watch::Sender<bool>);
+
+impl Drop for NotReadyAtEnd<'_> {
+    fn drop(&mut self) {
+        bridge::set_ready(self.0, false);
+    }
 }
 
 async fn reconnect(
@@ -76,7 +88,7 @@ async fn reconnect(
         bridge::set_ready(ready, false);
         error!(
             event = "bridge_failed",
-            error = %failure,
+            error = failure,
             retry_delay_secs = RECONNECT_DELAY.as_secs(),
             "Bridge failed, connecting again"
         );
