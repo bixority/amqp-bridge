@@ -1,4 +1,5 @@
 use crate::error::{BridgeError, Result};
+use lapin::types::ShortString;
 use lapin::uri::AMQPUri;
 use std::fmt::Display;
 use std::num::NonZeroU16;
@@ -9,10 +10,10 @@ pub struct Config {
     pub health_service_addr: String,
     pub health_service_port: u16,
     pub source_dsn: AMQPUri,
-    pub source_queue: String,
+    pub source_queue: ShortString,
     pub target_dsn: AMQPUri,
-    pub target_exchange: String,
-    pub target_routing_key: String,
+    pub target_exchange: ShortString,
+    pub target_routing_key: ShortString,
     /// How many messages may be on their way at the same time. Only 1 keeps their order.
     pub prefetch: NonZeroU16,
 }
@@ -34,15 +35,20 @@ impl Config {
         let required =
             |name| get_var(name).ok_or_else(|| BridgeError::Config(format!("{name} is not set")));
         let or_default = |name, default: &str| get_var(name).unwrap_or_else(|| default.to_owned());
+        // AMQP allows 255 bytes.
+        let short = |name, default: &str| {
+            ShortString::try_new(or_default(name, default))
+                .map_err(|reason| BridgeError::Config(format!("{name}: {reason}")))
+        };
         // An empty exchange name is valid, an empty number is a variable left blank.
         let number = |name| get_var(name).filter(|value| !value.is_empty());
 
         Ok(Self {
             source_dsn: parse("SOURCE_DSN", &required("SOURCE_DSN")?)?,
-            source_queue: or_default("SOURCE_QUEUE", "old"),
+            source_queue: short("SOURCE_QUEUE", "old")?,
             target_dsn: parse("TARGET_DSN", &required("TARGET_DSN")?)?,
-            target_exchange: or_default("TARGET_EXCHANGE", "new_xchg"),
-            target_routing_key: or_default("TARGET_ROUTING_KEY", "update"),
+            target_exchange: short("TARGET_EXCHANGE", "new_xchg")?,
+            target_routing_key: short("TARGET_ROUTING_KEY", "update")?,
             prefetch: number("PREFETCH")
                 .map_or(Ok(NonZeroU16::MIN), |value| parse("PREFETCH", &value))?,
             health_service_addr: or_default("HEALTH_SERVICE_ADDR", "0.0.0.0"),
@@ -97,9 +103,9 @@ mod tests {
         let config = with_dsns(&[("PREFETCH", ""), ("HEALTH_SERVICE_PORT", "")])?;
         assert_eq!(config.source_dsn.authority.host, "src");
         assert_eq!(config.target_dsn.authority.host, "dst");
-        assert_eq!(config.source_queue, "old");
-        assert_eq!(config.target_exchange, "new_xchg");
-        assert_eq!(config.target_routing_key, "update");
+        assert_eq!(config.source_queue.as_str(), "old");
+        assert_eq!(config.target_exchange.as_str(), "new_xchg");
+        assert_eq!(config.target_routing_key.as_str(), "update");
         assert_eq!(config.prefetch.get(), 1);
         assert_eq!(config.health_service_port, 8080);
         assert_eq!(config.health_service_addr, "0.0.0.0");
@@ -116,9 +122,9 @@ mod tests {
             ("HEALTH_SERVICE_PORT", "9000"),
             ("HEALTH_SERVICE_ADDR", "127.0.0.1"),
         ])?;
-        assert_eq!(config.source_queue, "q1");
-        assert_eq!(config.target_exchange, "");
-        assert_eq!(config.target_routing_key, "rk1");
+        assert_eq!(config.source_queue.as_str(), "q1");
+        assert_eq!(config.target_exchange.as_str(), "");
+        assert_eq!(config.target_routing_key.as_str(), "rk1");
         assert_eq!(config.prefetch.get(), 50);
         assert_eq!(config.health_service_port, 9000);
         assert_eq!(config.health_service_addr, "127.0.0.1");
@@ -126,8 +132,12 @@ mod tests {
     }
 
     #[test]
-    fn bad_numbers_are_errors() {
+    fn bad_values_are_errors() {
+        let long = "x".repeat(256);
         for (name, value) in [
+            ("SOURCE_QUEUE", long.as_str()),
+            ("TARGET_EXCHANGE", &long),
+            ("TARGET_ROUTING_KEY", &long),
             ("PREFETCH", "0"),
             ("PREFETCH", "65536"),
             ("HEALTH_SERVICE_PORT", "http"),

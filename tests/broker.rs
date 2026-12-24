@@ -7,6 +7,8 @@
 //! export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock
 //! ```
 
+#![recursion_limit = "256"]
+
 mod support;
 
 use amqp_bridge::{Config, Message, MessageTransformer, TransformError, run_with_recovery};
@@ -281,17 +283,50 @@ impl MessageTransformer for Unsteady {
     }
 }
 
-fn config(source: &Broker, target: &Broker) -> Result<Config> {
-    Ok(Config {
-        health_service_addr: String::new(),
-        health_service_port: 0,
-        source_dsn: source.dsn().parse()?,
-        source_queue: SOURCE_QUEUE.into(),
-        target_dsn: target.dsn().parse()?,
-        target_exchange: EXCHANGE.into(),
-        target_routing_key: KEY.into(),
-        prefetch: NonZeroU16::MIN,
-    })
+/// The bridge as a part of another program.
+struct Library {
+    stop: watch::Sender<bool>,
+    ready: watch::Receiver<bool>,
+    bridge: JoinHandle<()>,
+}
+
+impl Library {
+    fn start(
+        source: &Broker,
+        target: &Broker,
+        transformer: impl MessageTransformer + Send + 'static,
+    ) -> Result<Self> {
+        let config = Config {
+            health_service_addr: String::new(),
+            health_service_port: 0,
+            source_dsn: source.dsn().parse()?,
+            source_queue: SOURCE_QUEUE.into(),
+            target_dsn: target.dsn().parse()?,
+            target_exchange: EXCHANGE.into(),
+            target_routing_key: KEY.into(),
+            prefetch: NonZeroU16::MIN,
+        };
+        let (stop, mut stopped) = watch::channel(false);
+        let (is_ready, ready) = watch::channel(false);
+        let bridge = tokio::spawn(async move {
+            let shutdown = async move {
+                let _ = stopped.wait_for(|stopped| *stopped).await;
+            };
+            run_with_recovery(&config, shutdown, &is_ready, &transformer).await;
+        });
+        Ok(Self {
+            stop,
+            ready,
+            bridge,
+        })
+    }
+
+    async fn stop(self) -> Result<()> {
+        self.stop.send_replace(true);
+        timeout(DEADLINE, self.bridge).await??;
+        assert!(!*self.ready.borrow());
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -301,22 +336,38 @@ async fn tries_again_after_a_transformer_error() -> Result<()> {
     target.bind_target(&[], &[]).await?;
     source.send("message", BasicProperties::default()).await?;
 
-    let config = config(&source, &target)?;
-    let (stop, mut stopped) = watch::channel(false);
-    let (ready, is_ready) = watch::channel(false);
     let start = Instant::now();
-    let bridge = tokio::spawn(async move {
-        let shutdown = async move {
-            let _ = stopped.wait_for(|stopped| *stopped).await;
-        };
-        run_with_recovery(&config, shutdown, &ready, &Unsteady(AtomicU32::new(0))).await;
-    });
+    let bridge = Library::start(&source, &target, Unsteady(AtomicU32::new(0)))?;
     assert_eq!(target.receive_text().await?, "MESSAGE");
     assert!(start.elapsed() > Duration::from_secs(3), "retried too fast");
+    bridge.stop().await
+}
 
-    stop.send_replace(true);
-    timeout(DEADLINE, bridge).await??;
-    assert!(!*is_ready.borrow());
+/// Takes a second for each message.
+struct Slow;
+
+impl MessageTransformer for Slow {
+    async fn transform(&self, message: Message) -> std::result::Result<Message, TransformError> {
+        sleep(Duration::from_secs(1)).await;
+        Ok(message)
+    }
+}
+
+#[tokio::test]
+async fn finishes_only_the_message_in_flight_when_it_stops() -> Result<()> {
+    let (source, target) = brokers_with_target().await?;
+    source.send_numbers(3).await?;
+    let mut bridge = Library::start(&source, &target, Slow)?;
+    bridge.ready.wait_for(|ready| *ready).await?;
+    sleep(Duration::from_millis(300)).await;
+    bridge.stop().await?;
+
+    target.receive_numbers(1).await?;
+    assert_eq!(target.get(TARGET_QUEUE).await?, None);
+    for number in ["1", "2"] {
+        let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+        assert_eq!(left, number.as_bytes());
+    }
     Ok(())
 }
 

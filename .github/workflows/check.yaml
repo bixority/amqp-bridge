@@ -29,12 +29,14 @@ jobs:
             os: ubuntu-latest
           - rust: nightly
             os: ubuntu-latest
+          # Runners with macOS have no Docker for the end-to-end tests.
           - rust: stable
             os: macos-15
+            tests: --lib
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - run: rustup update ${{ matrix.rust }} --no-self-update && rustup default ${{ matrix.rust }}
-      - run: cargo test --locked
+      - run: cargo test --locked ${{ matrix.tests }}

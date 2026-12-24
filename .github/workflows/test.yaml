@@ -9,15 +9,6 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    services:
-      rabbitmq:
-        image: rabbitmq:4.4.1
-        ports: [ "5672:5672" ]
-        options: >-
-          --health-cmd "rabbitmq-diagnostics -q check_port_connectivity"
-          --health-interval 5s
-          --health-timeout 10s
-          --health-retries 20
     steps:
       - uses: actions/checkout@v7
         with:
@@ -25,6 +16,17 @@ jobs:
       - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
       - run: cargo fmt -- --check
       - run: cargo clippy --locked --all-targets -- -D warnings -W clippy::pedantic
-      - run: cargo test --locked -- --include-ignored
+      # The end-to-end tests start the latest RabbitMQ with testcontainers.
+      - run: cargo test --locked
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      - run: docker build --file Containerfile --tag amqp-bridge:test .
+      - run: cargo test --locked --test broker -- --ignored
         env:
-          AMQP_TEST_DSN: amqp://guest:guest@127.0.0.1:5672/%2f
+          AMQP_BRIDGE_IMAGE: amqp-bridge:test

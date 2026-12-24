@@ -28,9 +28,12 @@ const SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 /// Run the bridge until `shutdown` completes, and connect again after every failure.
 ///
 /// `ready` is true while messages can flow. Use this function in a program with an
-/// own HTTP server. To spawn it, move what it borrows into the task:
+/// own HTTP server. To spawn it, move what it borrows into the task. Newer compilers
+/// then need a higher recursion limit in the crate that does so:
 ///
 /// ```no_run
+/// #![recursion_limit = "256"]
+///
 /// use amqp_bridge::{BridgeResult, Config, PassThrough, run_with_recovery};
 /// use tokio::sync::watch;
 ///
@@ -95,9 +98,9 @@ pub async fn run_bridge_until(
 ) -> BridgeResult<()> {
     info!(
         event = "application_starting",
-        source_queue = config.source_queue,
-        target_exchange = config.target_exchange,
-        target_routing_key = config.target_routing_key,
+        source_queue = config.source_queue.as_str(),
+        target_exchange = config.target_exchange.as_str(),
+        target_routing_key = config.target_routing_key.as_str(),
         prefetch = config.prefetch,
         "Starting AMQP message bridge"
     );

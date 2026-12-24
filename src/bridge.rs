@@ -75,7 +75,7 @@ pub(crate) async fn run(
     };
     let mut consumer = source
         .basic_consume(
-            config.source_queue.as_str().into(),
+            config.source_queue.clone(),
             CONSUMER_TAG.into(),
             BasicConsumeOptions::default(),
             FieldTable::default(),
@@ -133,8 +133,8 @@ async fn open(config: &Config) -> Result<[(Connection, Channel); 2]> {
 }
 
 async fn connect(uri: &AMQPUri, broker: &'static str) -> Result<(Connection, Channel)> {
-    // Not more than the host: in a DSN with an unescaped password, parts of the
-    // password can end up in the port and the virtual host.
+    // Not more than the host: if special characters in the password are not
+    // escaped, parts of it can end up in every other part of the DSN.
     info!(
         event = "connecting",
         broker,
@@ -193,6 +193,7 @@ impl<T: MessageTransformer> Bridge<'_, T> {
         consumer: &mut Consumer,
         mut stop: watch::Receiver<bool>,
     ) -> Result<()> {
+        let stopping = stop.clone();
         consumer
             .take_until(async {
                 let _ = stop.wait_for(|stop| *stop).await;
@@ -200,12 +201,17 @@ impl<T: MessageTransformer> Bridge<'_, T> {
             })
             .map(|delivery| async {
                 let delivery = delivery.map_err(Failure::amqp("The source consumer failed"))?;
+                // The stream ends only when it is polled, and that is after a message
+                // is finished if `prefetch` of them are on their way.
+                if *stopping.borrow() {
+                    return Ok(());
+                }
                 self.forward(delivery).await
             })
             .buffer_unordered(self.config.prefetch.get().into())
             .try_for_each(|()| ready(Ok(())))
             .await?;
-        if *stop.borrow() {
+        if *stopping.borrow() {
             Ok(())
         } else {
             Err(Failure::ConsumerEnded)
@@ -273,8 +279,8 @@ impl<T: MessageTransformer> Bridge<'_, T> {
         let confirmation = self
             .target
             .basic_publish(
-                self.config.target_exchange.as_str().into(),
-                self.config.target_routing_key.as_str().into(),
+                self.config.target_exchange.clone(),
+                self.config.target_routing_key.clone(),
                 // Without `mandatory` the broker drops a message that matches no
                 // queue, and still confirms it.
                 BasicPublishOptions {

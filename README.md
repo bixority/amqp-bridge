@@ -10,7 +10,7 @@ Also available as a library, so that other programs can change the messages on t
 
 ## Quick start
 
-You need Rust 1.100 or newer and two AMQP brokers.
+You need Rust 1.100 or newer and two AMQP brokers. Of RabbitMQ, the latest release is supported.
 
 ```bash
 git clone https://github.com/bixority/amqp-bridge
@@ -141,19 +141,42 @@ async fn main() -> BridgeResult<()> {
 
 ### Changes in 0.4
 
+For a running bridge:
+
+- A message that matches no queue at the target was dropped. Now it stays in the source queue, and with `PREFETCH=1`
+  the messages behind it wait.
+- A value that is not valid ends the program. Before, a bad `HEALTH_SERVICE_PORT` meant 8080.
+- `/healthz` and `/startup` always answer 200. Only `/ready` depends on the brokers.
+- Only `LOG_FORMAT=pretty` selects the format for people. Before, every value except `json` did.
+- In the log, `error` replaces `exc_type`, `exc_value` and `exc_traceback`, and `preview` is always a string. Failures
+  are the events `bridge_failed` and `message_failed`.
+
+For a program that uses the library:
+
 - A transformer owns the message and is a plain `async fn`: no `async_trait`, no lifetimes. It can return any error.
 - The functions borrow the configuration and the transformer. Pass `&PassThrough` instead of `None`.
-- The DSNs in `Config` are parsed (`"amqp://…".parse()`), and `prefetch` is new.
+- The DSNs in `Config` are parsed (`"amqp://…".parse()`), names are `lapin::types::ShortString`, and `prefetch` is new.
 - `watch::Sender<bool>` replaces the shared health state.
-- In the log, `error` replaces `exc_type`, `exc_value` and `exc_traceback`.
 
 ## Development
 
 ```bash
 cargo test
-# with the tests that need a broker
-podman run -d --name rabbitmq -p 5672:5672 docker.io/library/rabbitmq:4.4.1
-AMQP_TEST_DSN=amqp://guest:guest@127.0.0.1:5672/%2f cargo test -- --include-ignored
+```
+
+The end-to-end tests start RabbitMQ with [testcontainers](https://rust.testcontainers.org) and need Docker. With
+Podman, start its socket first:
+
+```bash
+systemctl --user start podman.socket
+export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock
+```
+
+One test checks the container image and runs only when asked:
+
+```bash
+podman build -t localhost/amqp-bridge:test .
+AMQP_BRIDGE_IMAGE=localhost/amqp-bridge:test cargo test -- --ignored
 ```
 
 | File | |

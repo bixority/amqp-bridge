@@ -2,7 +2,7 @@ name: amqp-bridge
 
 services:
   old-rabbitmq-service:
-    image: docker.io/library/rabbitmq:4.3.6-management
+    image: docker.io/library/rabbitmq:management
     container_name: old-rabbitmq-service
     ports:
       - "5671:5672"
@@ -12,7 +12,7 @@ services:
       - ./.docker/20-definitions.conf:/etc/rabbitmq/conf.d/20-definitions.conf:ro,z
 
   new-rabbitmq-service:
-    image: docker.io/library/rabbitmq:4.3.6-management
+    image: docker.io/library/rabbitmq:management
     container_name: new-rabbitmq-service
     ports:
       - "5672:5672"
@@ -33,7 +33,9 @@ services:
       TARGET_DSN: "${TARGET_DSN:-amqp://guest:guest@new-rabbitmq-service:5672}"
       TARGET_EXCHANGE: "${TARGET_EXCHANGE:-xchg_queues}"
       TARGET_ROUTING_KEY: "${TARGET_ROUTING_KEY:-route_b}"
-      RUST_LOG: info
+      PREFETCH: "${PREFETCH:-1}"
+      LOG_FORMAT: "${LOG_FORMAT:-json}"
+      RUST_LOG: "${RUST_LOG:-info}"
     ports:
       - "8080:8080"
     depends_on:

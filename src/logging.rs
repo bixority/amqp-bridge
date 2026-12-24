@@ -97,6 +97,9 @@ impl std::io::Write for IoWriter<'_, '_> {
 /// Initialize the tracing subscriber based on the desired format.
 ///
 /// `RUST_LOG` selects what is logged. Without it that is `info`.
+///
+/// Do not name the field of an event `timestamp`, `level` or `logger`: the JSON line
+/// would have that key twice.
 pub fn init_logging(format: LogFormat) {
     let filter = EnvFilter::builder()
         .with_default_directive(Level::INFO.into())
