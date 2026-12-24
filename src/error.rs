@@ -1,56 +1,16 @@
+use std::io;
 use thiserror::Error;
 
+/// Why the bridge cannot run at all. Problems with the brokers are not errors:
+/// they are logged, and the bridge connects again.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum BridgeError {
-    #[error("AMQP error: {0}")]
-    Amqp(#[from] lapin::Error),
-
-    #[error("{context}: {source}")]
-    AmqpWithContext {
-        context: String,
-        #[source]
-        source: lapin::Error,
-    },
-
     #[error("Configuration error: {0}")]
     Config(String),
 
-    #[error("IO error: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("{context}: {source}")]
-    IoWithContext {
-        context: String,
-        #[source]
-        source: std::io::Error,
-    },
-
-    #[error("Health server error: {0}")]
-    HealthServer(String),
-
-    #[error("Connection lost during message processing")]
-    ConnectionLost,
-
-    #[error("Consumer error: {0}")]
-    ConsumerError(String),
-
-    #[error("Consumer stream ended unexpectedly")]
-    ConsumerStreamEnded,
-
-    #[error("Failed to acknowledge message: {0}")]
-    AckError(String),
-
-    #[error("Failed to negatively acknowledge message: {0}")]
-    NackError(String),
-
-    #[error("Message transformation failed: {0}")]
-    TransformError(String),
-
-    #[error("Failed to receive publish confirmation: {0}")]
-    PublishConfirmationError(String),
-
-    #[error("Exhausted all connection retries: {0}")]
-    ConnectionRetriesExhausted(String),
+    #[error("Health server on {address} failed: {source}")]
+    HealthServer { address: String, source: io::Error },
 }
 
 pub type Result<T> = std::result::Result<T, BridgeError>;

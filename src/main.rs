@@ -1,32 +1,25 @@
-use std::sync::Arc;
-use tokio::sync::RwLock;
+use amqp_bridge::{BridgeResult, Config, LogFormat, PassThrough, init_logging, run_with_ctrl_c};
+use tracing::error;
 
-use tracing::info;
+/// Runs the bridge with the configuration from the environment until Ctrl-C or SIGTERM.
+// One thread is enough: the bridge waits for the brokers most of the time, and
+// lapin reads and writes the sockets on threads of its own.
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    init_logging(LogFormat::from_env());
+    let code = if let Err(error) = run().await {
+        error!(event = "application_failed", %error, "Cannot run");
+        eprintln!("{error}");
+        1
+    } else {
+        0
+    };
+    // Returning would drop the runtime first, and a lapin thread that is still
+    // connecting panics without it.
+    std::process::exit(code);
+}
 
-use amqp_bridge::{
-    BridgeError, BridgeResult, Config, HealthState, LogFormat, init_logging, run_with_ctrl_c,
-};
-
-#[tokio::main]
-/// CLI entry point that initializes logging, loads config, and runs the bridge
-/// until Ctrl-C is received.
-///
-/// # Errors
-/// Returns an error if configuration cannot be loaded from the environment or
-/// if the underlying bridge fails to start or run.
-async fn main() -> BridgeResult<()> {
-    // Initialize logging based on LOG_FORMAT environment variable
-    // Use LOG_FORMAT=json for production/Loki, LOG_FORMAT=pretty for development
-    let log_format = LogFormat::from_env();
-    init_logging(log_format);
-
-    info!(event = "cli_start", log_format = ?log_format, "CLI starting");
-
-    let config = Config::from_env()
-        .map_err(|e| BridgeError::Config(format!("Failed to load configuration: {e}")))?;
-
-    let health_state = Arc::new(RwLock::new(HealthState::default()));
-
-    // Delegate orchestration to the library convenience function without a custom transformer
-    run_with_ctrl_c(config, health_state, None).await
+async fn run() -> BridgeResult<()> {
+    let config = Config::from_env()?;
+    run_with_ctrl_c(&config, &PassThrough).await
 }

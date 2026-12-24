@@ -1,6 +1,6 @@
 [package]
 name = "amqp-bridge"
-version = "0.3.15"
+version = "0.4.0"
 rust-version = "1.100"
 edition = "2024"
 description = "AMQP bridge"
@@ -8,17 +8,18 @@ license = "AGPL-3.0-only"
 
 [dependencies]
 thiserror = "2.0.24"
-async-trait = "0.1.92"
-axum = "0.8.9"
-futures = "0.3.34"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc"] }
 lapin = "4.13.0"
 serde = "1"
 serde_json = "1.0.157"
-tokio = { version = "1.55.0", features = ["full"] }
+tokio = { version = "1.55.0", features = ["macros", "net", "rt", "signal", "sync", "time"] }
 tracing = "0.1.45"
 tracing-serde = "0.2.1"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
-url = "2.5.9"
+
+[dev-dependencies]
+tokio = { version = "1.55.0", features = ["io-util", "process"] }
 
 [lints.rust]
 linker_messages = "allow"

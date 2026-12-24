@@ -3,180 +3,79 @@ use axum::Router;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::routing::get;
-use std::sync::Arc;
-use tokio::sync::RwLock;
-use tracing::{error, info};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tracing::info;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum HealthStatus {
-    Starting,
-    Healthy,
-    Unhealthy,
+/// The process runs. That does not depend on the brokers: a restart does not
+/// bring them back.
+async fn alive() -> StatusCode {
+    StatusCode::OK
 }
 
-#[derive(Debug, Clone)]
-pub struct HealthState {
-    pub liveness: HealthStatus,
-    pub readiness: HealthStatus,
-    pub last_message_processed: Option<std::time::Instant>,
-}
-
-impl Default for HealthState {
-    fn default() -> Self {
-        Self {
-            liveness: HealthStatus::Starting,
-            readiness: HealthStatus::Starting,
-            last_message_processed: None,
-        }
+async fn ready(State(ready): State<watch::Receiver<bool>>) -> StatusCode {
+    if *ready.borrow() {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     }
 }
 
-pub type SharedHealthState = Arc<RwLock<HealthState>>;
-
-// Health check handlers
-async fn liveness_probe(State(health_state): State<SharedHealthState>) -> StatusCode {
-    let state = health_state.read().await;
-
-    match state.liveness {
-        HealthStatus::Healthy => StatusCode::OK,
-        HealthStatus::Starting => {
-            info!("Liveness probe: starting");
-            StatusCode::OK // Allow pod to start
-        }
-        HealthStatus::Unhealthy => {
-            error!("Liveness probe: unhealthy");
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-    }
-}
-
-async fn readiness_probe(State(health_state): State<SharedHealthState>) -> StatusCode {
-    let state = health_state.read().await;
-
-    match state.readiness {
-        HealthStatus::Healthy => StatusCode::OK,
-        HealthStatus::Starting | HealthStatus::Unhealthy => {
-            error!("Readiness probe: not ready");
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-    }
-}
-
-async fn startup_probe(State(health_state): State<SharedHealthState>) -> StatusCode {
-    let state = health_state.read().await;
-
-    match state.liveness {
-        HealthStatus::Healthy => StatusCode::OK,
-        HealthStatus::Starting | HealthStatus::Unhealthy => {
-            info!("Startup probe: not started yet");
-            StatusCode::SERVICE_UNAVAILABLE
-        }
-    }
-}
-
-/// Run an HTTP health server exposing liveness, readiness and startup probes.
+/// Run an HTTP server with the probes `/healthz`, `/startup` and `/ready`.
+///
+/// `/ready` answers 200 while `ready` is true. The other two always do.
 ///
 /// # Errors
-/// Returns an error if the TCP listener cannot bind to the specified `ip` and `port`
-/// or if the HTTP server fails while serving requests.
+/// Returns an error if the server cannot listen on `address` and `port`.
 pub async fn run_health_server(
-    ip: String,
+    address: &str,
     port: u16,
-    health_state: SharedHealthState,
+    ready_state: watch::Receiver<bool>,
 ) -> Result<()> {
     let app = Router::new()
-        .route("/healthz", get(liveness_probe))
-        .route("/ready", get(readiness_probe))
-        .route("/startup", get(startup_probe))
-        .with_state(health_state);
+        .route("/healthz", get(alive))
+        .route("/startup", get(alive))
+        .route("/ready", get(ready))
+        .with_state(ready_state);
 
-    let addr = format!("{ip}:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr)
+    let address = format!("{address}:{port}");
+    let served = async {
+        let listener = TcpListener::bind(&address).await?;
+        info!(
+            event = "health_server_started",
+            address, "Health server is listening"
+        );
+        axum::serve(listener, app).await
+    };
+    served
         .await
-        .map_err(|source| BridgeError::IoWithContext {
-            context: "Failed to bind health server".to_string(),
-            source,
-        })?;
-
-    info!("Health check server listening on {}", addr);
-
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| BridgeError::HealthServer(format!("Health server error: {e}")))?;
-
-    Ok(())
+        .map_err(|source| BridgeError::HealthServer { address, source })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::StatusCode;
-
-    fn shared(state: HealthState) -> SharedHealthState {
-        Arc::new(RwLock::new(state))
-    }
 
     #[tokio::test]
-    async fn liveness_ok_for_starting_and_healthy() {
-        let st = shared(HealthState {
-            liveness: HealthStatus::Starting,
-            readiness: HealthStatus::Starting,
-            last_message_processed: None,
-        });
+    async fn only_readiness_follows_the_state() {
+        let (state, receiver) = watch::channel(false);
+        assert_eq!(alive().await, StatusCode::OK);
         assert_eq!(
-            super::liveness_probe(State(st.clone())).await,
-            StatusCode::OK
-        );
-
-        {
-            let mut w = st.write().await;
-            w.liveness = HealthStatus::Healthy;
-        }
-        assert_eq!(super::liveness_probe(State(st)).await, StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn liveness_unhealthy_returns_503() {
-        let st = shared(HealthState {
-            liveness: HealthStatus::Unhealthy,
-            readiness: HealthStatus::Unhealthy,
-            last_message_processed: None,
-        });
-        assert_eq!(
-            super::liveness_probe(State(st)).await,
+            ready(State(receiver.clone())).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
+        state.send_replace(true);
+        assert_eq!(ready(State(receiver)).await, StatusCode::OK);
     }
 
     #[tokio::test]
-    async fn readiness_ok_only_when_healthy() {
-        let st = shared(HealthState::default());
-        // default is Starting -> 503
-        assert_eq!(
-            super::readiness_probe(State(st.clone())).await,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-
-        {
-            let mut w = st.write().await;
-            w.readiness = HealthStatus::Healthy;
-        }
-        assert_eq!(super::readiness_probe(State(st)).await, StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn startup_ok_only_when_healthy() {
-        let st = shared(HealthState::default());
-        // default is Starting -> 503
-        assert_eq!(
-            super::startup_probe(State(st.clone())).await,
-            StatusCode::SERVICE_UNAVAILABLE
-        );
-
-        {
-            let mut w = st.write().await;
-            w.liveness = HealthStatus::Healthy;
-        }
-        assert_eq!(super::startup_probe(State(st)).await, StatusCode::OK);
+    async fn an_address_in_use_is_reported() {
+        let taken = TcpListener::bind(("127.0.0.1", 0)).await.expect("bind");
+        let address = taken.local_addr().expect("address");
+        let (_state, receiver) = watch::channel(false);
+        let error = run_health_server("127.0.0.1", address.port(), receiver)
+            .await
+            .expect_err("the port is taken");
+        assert!(error.to_string().contains(&address.to_string()), "{error}");
     }
 }
