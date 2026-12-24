@@ -33,7 +33,7 @@ TARGET_DSN=amqp://user:password@target-host:5672/%2f \
 | `TARGET_DSN` | required | Broker to write to |
 | `TARGET_EXCHANGE` | `new_xchg` | Must exist. Empty is the default exchange |
 | `TARGET_ROUTING_KEY` | `update` | |
-| `PREFETCH` | `1` | How many messages are on their way at the same time |
+| `PREFETCH` | `1` | How many messages are on their way at the same time. Limited by the channels that the target allows for a connection, 256 by default in RabbitMQ |
 | `HEALTH_SERVICE_ADDR` | `0.0.0.0` | |
 | `HEALTH_SERVICE_PORT` | `8080` | |
 | `LOG_FORMAT` | `json` | `pretty` for a format that is easier to read |
@@ -56,14 +56,12 @@ other cases the message goes back to the source queue. How safe a confirmed mess
 message that is not persistent, or a queue that is not durable, does not survive a restart of that broker.
 
 **Duplicates are possible.** If a connection is lost between the confirmation and the acknowledgement, the message is
-sent again. Consumers should expect that.
+sent again. If the exchange routes to several queues and one of them refuses the message, the others get a copy with
+every try. Consumers should expect that.
 
-**Messages the target does not take** stay in the source queue, and `/ready` answers 503:
-
-- No queue is bound for the routing key, a target queue is full and refuses messages, or a transformer fails: the
-  message is tried again after a second.
-- The target broker closes the channel, for example because the exchange does not exist: the bridge connects again
-  after 5 seconds.
+**Messages the target does not take** stay in the source queue and are tried again after a second. Meanwhile `/ready`
+answers 503. This happens when no queue is bound for the routing key, a target queue is full and refuses messages, the
+exchange does not exist, the message is too large for the target, or a transformer fails.
 
 A message that can never be delivered is tried for ever. To give up at some point, set a message TTL and a dead letter
 exchange for the source queue.
@@ -78,7 +76,7 @@ and lets messages pass one that is not deliverable. As many undeliverable messag
 |---|---|---|
 | `/healthz` | The process runs | |
 | `/startup` | The process runs | |
-| `/ready` | Messages can flow | Not connected, or the target did not take the last message |
+| `/ready` | Messages can flow | Not connected, the target did not take the last message, or it has not answered for 5 seconds |
 
 `/healthz` does not depend on the brokers, because a restart of the bridge does not repair them.
 
