@@ -8,8 +8,7 @@ all: build
 # Build the static binary
 build:
 	rustup target add $(RUST_TARGETARCH)-unknown-linux-musl
-	RUSTFLAGS='-C relocation-model=static -C strip=symbols' cargo build --release --target $(RUST_TARGETARCH)-unknown-linux-musl --target-dir $(TARGET_DIR)
-	strip $(OUTPUT)
+	cargo build --release --target $(RUST_TARGETARCH)-unknown-linux-musl --target-dir $(TARGET_DIR)
 
 # Build for release
 release: build
@@ -27,5 +26,5 @@ help:
 	@echo "Makefile commands:"
 	@echo "  make           Build the static binary"
 	@echo "  make build     Build the static binary"
-	@echo "  make release   Build the binarynfor release"
+	@echo "  make release   Build the binary for release"
 	@echo "  make clean     Remove build artifacts"
