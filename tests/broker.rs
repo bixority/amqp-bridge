@@ -1,284 +1,39 @@
-//! End-to-end tests against a real broker.
+//! End-to-end tests against real brokers, which testcontainers starts and removes.
+//!
+//! They need Docker. With Podman, start its socket and name it in `DOCKER_HOST`:
 //!
 //! ```bash
-//! AMQP_TEST_DSN=amqp://guest:guest@127.0.0.1:5672/%2f cargo test -- --ignored
+//! systemctl --user start podman.socket
+//! export DOCKER_HOST=unix://$XDG_RUNTIME_DIR/podman/podman.sock
 //! ```
 
+mod support;
+
 use amqp_bridge::{Config, Message, MessageTransformer, TransformError, run_with_recovery};
-use lapin::options::{
-    BasicAckOptions, BasicGetOptions, BasicPublishOptions, ConfirmSelectOptions,
-    ExchangeDeclareOptions, ExchangeDeleteOptions, QueueBindOptions, QueueDeclareOptions,
-    QueueDeleteOptions,
-};
-use lapin::types::{AMQPValue, FieldTable, ShortString};
-use lapin::{BasicProperties, Channel, Connection, ConnectionProperties, ExchangeKind};
+use lapin::types::AMQPValue;
+use lapin::{BasicProperties, ExchangeKind};
 use std::collections::BTreeSet;
-use std::error::Error;
-use std::net::SocketAddr;
-use std::process::{ExitStatus, Stdio};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroU16;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use support::{
+    Bridge, Broker, DEADLINE, EXCHANGE, KEY, Result, SOURCE_QUEUE, TARGET_QUEUE, brokers,
+    brokers_with_target, dsn, strict_quorum_queue, table, text, wait_for_ready,
+};
+use testcontainers::core::IntoContainerPort;
+use testcontainers::runners::AsyncRunner;
+use testcontainers::{GenericImage, ImageExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::{Child, Command};
+use tokio::process::Command;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
-type TestResult = Result<(), Box<dyn Error>>;
-
-const DEADLINE: Duration = Duration::from_secs(30);
-
-fn dsn() -> String {
-    std::env::var("AMQP_TEST_DSN").expect("AMQP_TEST_DSN must point to a test broker")
-}
-
-/// The test DSN with another address.
-fn dsn_at(address: SocketAddr) -> String {
-    let dsn = dsn();
-    let (user, rest) = dsn.split_once('@').expect("a DSN with credentials");
-    let path = rest.split_once('/').map_or("", |(_, path)| path);
-    format!("{user}@{address}/{path}")
-}
-
-/// The running binary, killed at the end of the test.
-struct Bridge {
-    process: Child,
-    port: u16,
-}
-
-impl Bridge {
-    /// Forwards from `<name>.source` to `<name>.exchange`.
-    async fn start(name: &str, variables: &[(&str, &str)]) -> std::io::Result<Self> {
-        let port = TcpListener::bind(("127.0.0.1", 0))
-            .await?
-            .local_addr()?
-            .port();
-        let process = Command::new(env!("CARGO_BIN_EXE_amqp-bridge"))
-            .env("SOURCE_DSN", dsn())
-            .env("SOURCE_QUEUE", format!("{name}.source"))
-            .env("TARGET_DSN", dsn())
-            .env("TARGET_EXCHANGE", format!("{name}.exchange"))
-            .env("TARGET_ROUTING_KEY", "key")
-            .env("HEALTH_SERVICE_ADDR", "127.0.0.1")
-            .env("HEALTH_SERVICE_PORT", port.to_string())
-            .envs(variables.iter().copied())
-            .stdout(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        Ok(Self { process, port })
-    }
-
-    async fn status(&self, path: &str) -> std::io::Result<u16> {
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).await?;
-        let request =
-            format!("GET {path} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n");
-        stream.write_all(request.as_bytes()).await?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response).await?;
-        let code = response
-            .split(' ')
-            .nth(1)
-            .and_then(|code| code.parse().ok());
-        Ok(code.unwrap_or(0))
-    }
-
-    async fn wait_for_ready(&self, expected: u16) -> TestResult {
-        let start = Instant::now();
-        while start.elapsed() < DEADLINE {
-            if self
-                .status("/ready")
-                .await
-                .is_ok_and(|code| code == expected)
-            {
-                return Ok(());
-            }
-            sleep(Duration::from_millis(20)).await;
-        }
-        Err(format!("/ready did not become {expected}").into())
-    }
-
-    /// Sends SIGTERM and returns how the bridge ended, and how fast.
-    async fn terminate(&mut self) -> Result<(ExitStatus, Duration), Box<dyn Error>> {
-        let id = self.process.id().ok_or("the bridge has ended")?;
-        let start = Instant::now();
-        Command::new("kill").arg(id.to_string()).status().await?;
-        let status = timeout(DEADLINE, self.process.wait()).await??;
-        Ok((status, start.elapsed()))
-    }
-}
-
-/// The queues and the exchange of one test, on the broker that is both source and target.
-struct Broker {
-    name: &'static str,
-    channel: Channel,
-    _connection: Connection,
-}
-
-impl Broker {
-    /// Declares `<name>.source`.
-    async fn new(name: &'static str, source: &[(&str, AMQPValue)]) -> Result<Self, lapin::Error> {
-        let connection = Connection::connect(&dsn(), ConnectionProperties::default()).await?;
-        let channel = connection.create_channel().await?;
-        channel
-            .confirm_select(ConfirmSelectOptions::default())
-            .await?;
-        let broker = Self {
-            name,
-            channel,
-            _connection: connection,
-        };
-        // An earlier run can have left messages.
-        for queue in ["source", "target"] {
-            broker
-                .channel
-                .queue_delete(broker.named(queue), QueueDeleteOptions::default())
-                .await?;
-        }
-        broker
-            .channel
-            .exchange_delete(broker.named("exchange"), ExchangeDeleteOptions::default())
-            .await?;
-        broker.declare_queue("source", source).await?;
-        Ok(broker)
-    }
-
-    /// With the exchange, and `<name>.target` bound to it.
-    async fn with_target(name: &'static str) -> Result<Self, lapin::Error> {
-        let broker = Self::new(name, &[]).await?;
-        broker.declare_exchange(ExchangeKind::Direct).await?;
-        broker.bind_target(&[], &[]).await?;
-        Ok(broker)
-    }
-
-    fn named(&self, what: &str) -> ShortString {
-        format!("{}.{what}", self.name).into()
-    }
-
-    async fn declare_queue(
-        &self,
-        what: &str,
-        arguments: &[(&str, AMQPValue)],
-    ) -> Result<(), lapin::Error> {
-        let mut table = table(arguments);
-        table.insert("x-expires".into(), 60_000.into());
-        let options = QueueDeclareOptions::durable();
-        self.channel
-            .queue_declare(self.named(what), options, table)
-            .await?;
-        Ok(())
-    }
-
-    async fn declare_exchange(&self, kind: ExchangeKind) -> Result<(), lapin::Error> {
-        let options = ExchangeDeclareOptions {
-            durable: true,
-            auto_delete: true,
-            ..ExchangeDeclareOptions::default()
-        };
-        self.channel
-            .exchange_declare(self.named("exchange"), kind, options, FieldTable::default())
-            .await
-    }
-
-    async fn bind_target(
-        &self,
-        queue: &[(&str, AMQPValue)],
-        binding: &[(&str, AMQPValue)],
-    ) -> Result<(), lapin::Error> {
-        self.declare_queue("target", queue).await?;
-        self.channel
-            .queue_bind(
-                self.named("target"),
-                self.named("exchange"),
-                "key".into(),
-                QueueBindOptions::default(),
-                table(binding),
-            )
-            .await
-    }
-
-    async fn send(&self, body: &[u8], properties: BasicProperties) -> Result<(), lapin::Error> {
-        self.channel
-            .basic_publish(
-                ShortString::default(),
-                self.named("source"),
-                BasicPublishOptions::default(),
-                body,
-                properties,
-            )
-            .await?
-            .await?;
-        Ok(())
-    }
-
-    /// The next message in `<name>.target`, waiting for it if needed.
-    async fn receive(&self) -> Result<(Vec<u8>, BasicProperties), Box<dyn Error>> {
-        let start = Instant::now();
-        while start.elapsed() < DEADLINE {
-            if let Some(message) = self
-                .channel
-                .basic_get(self.named("target"), BasicGetOptions::default())
-                .await?
-            {
-                message.ack(BasicAckOptions::default()).await?;
-                return Ok((message.delivery.data, message.delivery.properties));
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-        Err(format!("no message in {}.target", self.name).into())
-    }
-
-    async fn receive_text(&self) -> Result<String, Box<dyn Error>> {
-        Ok(String::from_utf8(self.receive().await?.0)?)
-    }
-}
-
-fn table(arguments: &[(&str, AMQPValue)]) -> FieldTable {
-    let mut table = FieldTable::default();
-    for (name, value) in arguments {
-        table.insert((*name).into(), value.clone());
-    }
-    table
-}
-
-fn text(value: &str) -> AMQPValue {
-    AMQPValue::LongString(value.into())
-}
-
-/// Drops a message after its second counted delivery. The default limit is 20.
-fn strict_quorum_queue() -> [(&'static str, AMQPValue); 2] {
-    [
-        ("x-queue-type", text("quorum")),
-        ("x-delivery-limit", AMQPValue::LongInt(1)),
-    ]
-}
-
-/// Forwards connections to the broker until aborted; aborting cuts them all.
-fn proxy(listener: TcpListener) -> JoinHandle<()> {
-    let dsn = dsn();
-    let address = dsn
-        .rsplit('@')
-        .next()
-        .and_then(|rest| rest.split('/').next());
-    let broker = address.unwrap_or_default().to_owned();
-    tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        while let Ok((mut client, _)) = listener.accept().await {
-            let broker = broker.clone();
-            connections.spawn(async move {
-                if let Ok(mut server) = TcpStream::connect(broker).await {
-                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
-                }
-            });
-        }
-    })
-}
-
 #[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn forwards_payload_and_properties_in_order() -> TestResult {
-    let broker = Broker::with_target("forward").await?;
-    let bridge = Bridge::start("forward", &[]).await?;
+async fn forwards_payload_and_properties_in_order() -> Result<()> {
+    let (source, target) = brokers_with_target().await?;
+    let bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
     bridge.wait_for_ready(200).await?;
     assert_eq!(bridge.status("/healthz").await?, 200);
     assert_eq!(bridge.status("/startup").await?, 200);
@@ -298,10 +53,10 @@ async fn forwards_payload_and_properties_in_order() -> TestResult {
         split_character.as_bytes(),
     ];
     for body in bodies {
-        broker.send(body, properties.clone()).await?;
+        source.send(body, properties.clone()).await?;
     }
     for body in bodies {
-        let (data, received) = broker.receive().await?;
+        let (data, received) = target.receive().await?;
         assert!(data == body, "body of {} bytes changed", body.len());
         assert_eq!(received, properties);
     }
@@ -309,205 +64,214 @@ async fn forwards_payload_and_properties_in_order() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn keeps_messages_that_match_no_queue() -> TestResult {
-    let broker = Broker::new("unroutable", &strict_quorum_queue()).await?;
-    broker.declare_exchange(ExchangeKind::Direct).await?;
-    let bridge = Bridge::start("unroutable", &[]).await?;
+async fn keeps_messages_that_match_no_queue() -> Result<()> {
+    let (source, target) = brokers(&strict_quorum_queue()).await?;
+    target.declare_exchange(ExchangeKind::Direct).await?;
+    let bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
     bridge.wait_for_ready(200).await?;
-    broker.send(b"message", BasicProperties::default()).await?;
+    source.send("message", BasicProperties::default()).await?;
     bridge.wait_for_ready(503).await?;
 
     // Some retries later the message is still there.
     sleep(Duration::from_secs(5)).await;
     assert_eq!(bridge.status("/ready").await?, 503);
     assert_eq!(bridge.status("/healthz").await?, 200);
-    broker.bind_target(&[], &[]).await?;
-    assert_eq!(broker.receive_text().await?, "message");
+    target.bind_target(&[], &[]).await?;
+    assert_eq!(target.receive_text().await?, "message");
     bridge.wait_for_ready(200).await
 }
 
 #[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn keeps_messages_while_the_exchange_is_missing() -> TestResult {
-    let broker = Broker::new("missing", &strict_quorum_queue()).await?;
-    broker.send(b"message", BasicProperties::default()).await?;
-    let bridge = Bridge::start("missing", &[]).await?;
+async fn keeps_messages_while_the_exchange_is_missing() -> Result<()> {
+    let (source, target) = brokers(&strict_quorum_queue()).await?;
+    source.send("message", BasicProperties::default()).await?;
+    let bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
 
     // The target closes the channel each time: this is three connections.
     sleep(Duration::from_secs(12)).await;
     assert_eq!(bridge.status("/healthz").await?, 200);
-    broker.declare_exchange(ExchangeKind::Direct).await?;
-    broker.bind_target(&[], &[]).await?;
-    assert_eq!(broker.receive_text().await?, "message");
+    target.declare_exchange(ExchangeKind::Direct).await?;
+    target.bind_target(&[], &[]).await?;
+    assert_eq!(target.receive_text().await?, "message");
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn keeps_messages_while_the_target_queue_is_full() -> TestResult {
-    let broker = Broker::new("full", &[]).await?;
-    broker.declare_exchange(ExchangeKind::Direct).await?;
+async fn keeps_messages_while_the_target_queue_is_full() -> Result<()> {
+    let (source, target) = brokers(&[]).await?;
+    target.declare_exchange(ExchangeKind::Direct).await?;
     let one_message = [
         ("x-max-length", AMQPValue::LongInt(1)),
         ("x-overflow", text("reject-publish")),
     ];
-    broker.bind_target(&one_message, &[]).await?;
-    let bridge = Bridge::start("full", &[]).await?;
-    for number in 0..5 {
-        let body = format!("{number}");
-        broker
-            .send(body.as_bytes(), BasicProperties::default())
-            .await?;
-    }
-    bridge.wait_for_ready(503).await?;
-    for number in 0..5 {
-        assert_eq!(broker.receive_text().await?, format!("{number}"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn other_messages_pass_a_refused_one() -> TestResult {
-    let broker = Broker::new("pass", &[]).await?;
-    broker.declare_exchange(ExchangeKind::Headers).await?;
-    broker.bind_target(&[], &[("good", text("yes"))]).await?;
-    broker.send(b"refused", BasicProperties::default()).await?;
-    let good = BasicProperties::default().with_headers(table(&[("good", text("yes"))]));
-    for number in 0..20 {
-        broker
-            .send(format!("{number}").as_bytes(), good.clone())
-            .await?;
-    }
-    let mut bridge = Bridge::start("pass", &[("PREFETCH", "2")]).await?;
-    for number in 0..20 {
-        assert_eq!(broker.receive_text().await?, format!("{number}"));
-    }
-    assert!(bridge.terminate().await?.0.success());
-    let left = broker
-        .channel
-        .basic_get(broker.named("source"), BasicGetOptions::default())
-        .await?
-        .ok_or("the refused message is lost")?;
-    assert_eq!(left.delivery.data, b"refused");
-    Ok(())
-}
-
-#[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn reconnects_after_an_idle_target_connection_is_cut() -> TestResult {
-    let broker = Broker::with_target("reconnect").await?;
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let address = listener.local_addr()?;
-    let first = proxy(listener);
-    let bridge = Bridge::start("reconnect", &[("TARGET_DSN", &dsn_at(address))]).await?;
+    target.bind_target(&one_message, &[]).await?;
+    let bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
     bridge.wait_for_ready(200).await?;
-    broker.send(b"before", BasicProperties::default()).await?;
-    assert_eq!(broker.receive_text().await?, "before");
-
-    first.abort();
-    let _ = first.await;
+    source.send_numbers(5).await?;
     bridge.wait_for_ready(503).await?;
-    broker.send(b"after", BasicProperties::default()).await?;
+    target.receive_numbers(5).await
+}
 
-    proxy(TcpListener::bind(address).await?);
-    assert_eq!(broker.receive_text().await?, "after");
+#[tokio::test]
+async fn other_messages_pass_a_refused_one() -> Result<()> {
+    let (source, target) = brokers(&[]).await?;
+    target.declare_exchange(ExchangeKind::Headers).await?;
+    let wanted = [("wanted", text("yes"))];
+    target.bind_target(&[], &wanted).await?;
+    source.send("refused", BasicProperties::default()).await?;
+    let properties = BasicProperties::default().with_headers(table(&wanted));
+    for number in 0..20 {
+        source.send(number.to_string(), properties.clone()).await?;
+    }
+    let mut bridge = Bridge::start(&source.dsn(), &target.dsn(), 2).await?;
+    target.receive_numbers(20).await?;
+    bridge.terminate().await?;
+    let (left, _) = source.get(SOURCE_QUEUE).await?.ok_or("message lost")?;
+    assert_eq!(left, b"refused");
+    Ok(())
+}
+
+#[tokio::test]
+async fn waits_for_a_target_that_is_down() -> Result<()> {
+    let (source, mut target) = brokers_with_target().await?;
+    let bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
+    bridge.wait_for_ready(200).await?;
+
+    // No message is on its way that could fail.
+    target.shut_down().await?;
+    bridge.wait_for_ready(503).await?;
+    assert_eq!(bridge.status("/healthz").await?, 200);
+    source.send_numbers(3).await?;
+    target.bring_back().await?;
+    target.receive_numbers(3).await?;
     bridge.wait_for_ready(200).await
 }
 
 #[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn loses_nothing_when_the_target_is_cut_under_load() -> TestResult {
-    const COUNT: u32 = 3_000;
-    let broker = Broker::with_target("load").await?;
-    for number in 0..COUNT {
-        broker
-            .send(number.to_string().as_bytes(), BasicProperties::default())
+async fn waits_for_a_source_that_is_down() -> Result<()> {
+    let (mut source, target) = brokers_with_target().await?;
+    let bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
+    bridge.wait_for_ready(200).await?;
+
+    source.shut_down().await?;
+    bridge.wait_for_ready(503).await?;
+    source.bring_back().await?;
+    source.send_numbers(3).await?;
+    target.receive_numbers(3).await?;
+    bridge.wait_for_ready(200).await
+}
+
+#[tokio::test]
+async fn is_not_ready_while_the_target_blocks_publishers() -> Result<()> {
+    let (source, target) = brokers_with_target().await?;
+    let bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
+    bridge.wait_for_ready(200).await?;
+
+    // The broker blocks a connection when it publishes during a memory alarm.
+    let limit = "set_vm_memory_high_watermark";
+    target.rabbitmqctl(&[limit, "absolute", "1"]).await?;
+    let mut count = 0;
+    let start = Instant::now();
+    while bridge.status("/ready").await? == 200 {
+        assert!(start.elapsed() < DEADLINE, "always ready");
+        source
+            .send(count.to_string(), BasicProperties::default())
             .await?;
+        count += 1;
+        sleep(Duration::from_millis(100)).await;
     }
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    target.rabbitmqctl(&[limit, "0.6"]).await?;
+    target.receive_numbers(count).await?;
+    bridge.wait_for_ready(200).await
+}
+
+/// Forwards connections to `address` until aborted. Aborting cuts them all.
+fn proxy(listener: TcpListener, address: String) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        while let Ok((mut client, _)) = listener.accept().await {
+            let address = address.clone();
+            connections.spawn(async move {
+                if let Ok(mut server) = TcpStream::connect(address).await {
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                }
+            });
+        }
+    })
+}
+
+#[tokio::test]
+async fn loses_nothing_when_the_target_is_cut_under_load() -> Result<()> {
+    const COUNT: u32 = 3_000;
+    let (source, target) = brokers_with_target().await?;
+    source.send_numbers(COUNT).await?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let address = listener.local_addr()?;
-    let first = proxy(listener);
-    let target = dsn_at(address);
-    let _bridge = Bridge::start("load", &[("TARGET_DSN", &target), ("PREFETCH", "50")]).await?;
+    let first = proxy(listener, target.address.clone());
+    let target_dsn = dsn(&address.to_string());
+    let _bridge = Bridge::start(&source.dsn(), &target_dsn, 50).await?;
 
     let mut missing: BTreeSet<u32> = (0..COUNT).collect();
     while missing.len() > COUNT as usize - 200 {
-        missing.remove(&broker.receive_text().await?.parse()?);
+        missing.remove(&target.receive_text().await?.parse()?);
     }
     first.abort();
     let _ = first.await;
-    proxy(TcpListener::bind(address).await?);
+    proxy(TcpListener::bind(address).await?, target.address.clone());
     while !missing.is_empty() {
-        missing.remove(&broker.receive_text().await?.parse()?);
+        missing.remove(&target.receive_text().await?.parse()?);
     }
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn sigterm_ends_the_bridge() -> TestResult {
-    let broker = Broker::with_target("sigterm").await?;
-    let mut bridge = Bridge::start("sigterm", &[("PREFETCH", "20")]).await?;
+async fn sigterm_ends_the_bridge() -> Result<()> {
+    let (source, target) = brokers_with_target().await?;
+    let mut bridge = Bridge::start(&source.dsn(), &target.dsn(), 20).await?;
     bridge.wait_for_ready(200).await?;
-    for number in 0..500 {
-        broker
-            .send(format!("{number}").as_bytes(), BasicProperties::default())
-            .await?;
-    }
-    let (status, time) = bridge.terminate().await?;
-    assert!(status.success(), "{status}");
-    assert!(time < Duration::from_secs(2), "{time:?}");
+    source.send_numbers(500).await?;
+    bridge.terminate().await?;
 
     // What was published is acknowledged, so a second bridge repeats nothing.
-    let _second = Bridge::start("sigterm", &[]).await?;
-    for number in 0..500 {
-        assert_eq!(broker.receive_text().await?, format!("{number}"));
-    }
-    Ok(())
+    let _second = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
+    target.receive_numbers(500).await
 }
 
 #[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn sigterm_gives_a_failed_message_back() -> TestResult {
-    let broker = Broker::new("back", &strict_quorum_queue()).await?;
-    broker.declare_exchange(ExchangeKind::Direct).await?;
-    broker.send(b"message", BasicProperties::default()).await?;
+async fn sigterm_gives_a_failed_message_back() -> Result<()> {
+    let (source, target) = brokers(&strict_quorum_queue()).await?;
+    target.declare_exchange(ExchangeKind::Direct).await?;
+    source.send("message", BasicProperties::default()).await?;
     for _ in 0..3 {
-        let mut bridge = Bridge::start("back", &[]).await?;
+        let mut bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
         // It has failed once and waits to put the message back.
         sleep(Duration::from_millis(500)).await;
-        let (status, time) = bridge.terminate().await?;
-        assert!(status.success(), "{status}");
-        assert!(time < Duration::from_secs(2), "{time:?}");
+        bridge.terminate().await?;
     }
-    broker.bind_target(&[], &[]).await?;
-    let _bridge = Bridge::start("back", &[]).await?;
-    assert_eq!(broker.receive_text().await?, "message");
+    target.bind_target(&[], &[]).await?;
+    let _bridge = Bridge::start(&source.dsn(), &target.dsn(), 1).await?;
+    assert_eq!(target.receive_text().await?, "message");
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn sigterm_ends_a_bridge_that_is_connecting() -> TestResult {
-    let _broker = Broker::with_target("silent").await?;
+async fn sigterm_ends_a_bridge_that_is_connecting() -> Result<()> {
     // Accepts connections and never answers.
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
-    let target = dsn_at(listener.local_addr()?);
-    let mut bridge = Bridge::start("silent", &[("TARGET_DSN", &target)]).await?;
-    let _connection = timeout(DEADLINE, listener.accept()).await??;
-    let (status, time) = bridge.terminate().await?;
-    assert!(status.success(), "{status}");
-    assert!(time < Duration::from_secs(2), "{time:?}");
-    Ok(())
+    let silent = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let silent_dsn = dsn(&silent.local_addr()?.to_string());
+    let mut bridge = Bridge::start(&silent_dsn, &silent_dsn, 1).await?;
+    let _connection = timeout(DEADLINE, silent.accept()).await??;
+    bridge.terminate().await
 }
 
-/// Fails the first three times, then marks the message.
+/// Fails the first three times, then changes the message.
 struct Unsteady(AtomicU32);
 
 impl MessageTransformer for Unsteady {
-    async fn transform(&self, mut message: Message) -> Result<Message, TransformError> {
+    async fn transform(
+        &self,
+        mut message: Message,
+    ) -> std::result::Result<Message, TransformError> {
         tokio::task::yield_now().await;
         if self.0.fetch_add(1, Ordering::Relaxed) < 3 {
             return Err("not yet".into());
@@ -517,24 +281,27 @@ impl MessageTransformer for Unsteady {
     }
 }
 
-#[tokio::test]
-#[ignore = "needs a broker, see the top of this file"]
-async fn tries_again_after_a_transformer_error() -> TestResult {
-    let broker = Broker::new("transform", &strict_quorum_queue()).await?;
-    broker.declare_exchange(ExchangeKind::Direct).await?;
-    broker.bind_target(&[], &[]).await?;
-    broker.send(b"message", BasicProperties::default()).await?;
-
-    let config = Config {
+fn config(source: &Broker, target: &Broker) -> Result<Config> {
+    Ok(Config {
         health_service_addr: String::new(),
         health_service_port: 0,
-        source_dsn: dsn().parse()?,
-        source_queue: "transform.source".to_owned(),
-        target_dsn: dsn().parse()?,
-        target_exchange: "transform.exchange".to_owned(),
-        target_routing_key: "key".to_owned(),
-        prefetch: std::num::NonZeroU16::MIN,
-    };
+        source_dsn: source.dsn().parse()?,
+        source_queue: SOURCE_QUEUE.into(),
+        target_dsn: target.dsn().parse()?,
+        target_exchange: EXCHANGE.into(),
+        target_routing_key: KEY.into(),
+        prefetch: NonZeroU16::MIN,
+    })
+}
+
+#[tokio::test]
+async fn tries_again_after_a_transformer_error() -> Result<()> {
+    let (source, target) = brokers(&strict_quorum_queue()).await?;
+    target.declare_exchange(ExchangeKind::Direct).await?;
+    target.bind_target(&[], &[]).await?;
+    source.send("message", BasicProperties::default()).await?;
+
+    let config = config(&source, &target)?;
     let (stop, mut stopped) = watch::channel(false);
     let (ready, is_ready) = watch::channel(false);
     let start = Instant::now();
@@ -544,7 +311,7 @@ async fn tries_again_after_a_transformer_error() -> TestResult {
         };
         run_with_recovery(&config, shutdown, &ready, &Unsteady(AtomicU32::new(0))).await;
     });
-    assert_eq!(broker.receive_text().await?, "MESSAGE");
+    assert_eq!(target.receive_text().await?, "MESSAGE");
     assert!(start.elapsed() > Duration::from_secs(3), "retried too fast");
 
     stop.send_replace(true);
@@ -554,7 +321,7 @@ async fn tries_again_after_a_transformer_error() -> TestResult {
 }
 
 #[tokio::test]
-async fn a_bad_configuration_ends_the_bridge() -> TestResult {
+async fn a_bad_configuration_ends_the_bridge() -> Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_amqp-bridge"))
         .env("SOURCE_DSN", "amqp://user:sec#ret@host")
         .env("LOG_FORMAT", "json")
@@ -567,5 +334,55 @@ async fn a_bad_configuration_ends_the_bridge() -> TestResult {
         assert!(text.contains("Configuration error: SOURCE_DSN"), "{text}");
         assert!(!text.contains("sec"), "{text}");
     }
+    Ok(())
+}
+
+/// The image has to be built first:
+///
+/// ```bash
+/// podman build -t localhost/amqp-bridge:test .
+/// AMQP_BRIDGE_IMAGE=localhost/amqp-bridge:test cargo test -- --ignored
+/// ```
+#[tokio::test]
+#[ignore = "needs AMQP_BRIDGE_IMAGE"]
+async fn the_container_image_forwards_and_stops() -> Result<()> {
+    let image = std::env::var("AMQP_BRIDGE_IMAGE")?;
+    let (name, tag) = image.rsplit_once(':').ok_or("a name with a tag")?;
+    let id = std::process::id();
+    let network = format!("amqp-bridge-test-{id}");
+    let [source_name, target_name] = ["source", "target"].map(|role| format!("{role}-{id}"));
+    let broker = async |name: &str| {
+        Broker::start(|| {
+            Broker::image()
+                .with_network(network.as_str())
+                .with_container_name(name)
+        })
+        .await
+    };
+    let (source, target) = tokio::try_join!(broker(&source_name), broker(&target_name))?;
+    source.declare_queue(SOURCE_QUEUE, &[]).await?;
+    target.declare_exchange(ExchangeKind::Direct).await?;
+    target.bind_target(&[], &[]).await?;
+
+    let bridge = GenericImage::new(name, tag)
+        .with_exposed_port(8080.tcp())
+        .with_network(network.as_str())
+        .with_env_var("SOURCE_DSN", dsn(&source_name))
+        .with_env_var("SOURCE_QUEUE", SOURCE_QUEUE)
+        .with_env_var("TARGET_DSN", dsn(&target_name))
+        .with_env_var("TARGET_EXCHANGE", EXCHANGE)
+        .with_env_var("TARGET_ROUTING_KEY", KEY)
+        .start()
+        .await?;
+    let health = SocketAddr::from((Ipv4Addr::LOCALHOST, bridge.get_host_port_ipv4(8080).await?));
+    wait_for_ready(health, 200).await?;
+    source.send_numbers(3).await?;
+    target.receive_numbers(3).await?;
+    assert_eq!(target.get(TARGET_QUEUE).await?, None);
+
+    let start = Instant::now();
+    bridge.stop().await?;
+    assert!(start.elapsed() < Duration::from_secs(3), "killed");
+    assert_eq!(bridge.exit_code().await?, Some(0));
     Ok(())
 }
